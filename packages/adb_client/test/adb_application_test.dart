@@ -109,6 +109,38 @@ not-a-package
     },
   );
 
+  test('parses active data install and hidden system base package', () {
+    final dump = AdbApplicationParser.parsePackageInstallDump('''
+  Package [com.palsmon.app] (abc):
+    codePath=/data/app/~~Xx==/com.palsmon.app-Yy==
+    versionCode=24 minSdk=24 targetSdk=34
+    versionName=1.0.24
+    User 0: installed=true enabled=0 stopped=false
+Hidden system packages:
+  Package [com.palsmon.app]:
+    codePath=/system/app/zhongxiangy
+    versionCode=6 minSdk=24 targetSdk=30
+    versionName=1.0.6
+''');
+    final info = dump['com.palsmon.app']!;
+    expect(info.versionName, '1.0.24');
+    expect(info.versionCode, 24);
+    expect(info.codePath, '/data/app/~~Xx==/com.palsmon.app-Yy==');
+    expect(info.systemVersionName, '1.0.6');
+    expect(info.systemVersionCode, 6);
+    expect(info.systemCodePath, '/system/app/zhongxiangy');
+  });
+
+  test('prefers data apk path from pm path output', () {
+    expect(
+      AdbApplicationParser.preferredApkPath('''
+package:/system/app/zhongxiangy/zhongxiangy.apk
+package:/data/app/~~Xx==/com.palsmon.app-Yy==/base.apk
+'''),
+      '/data/app/~~Xx==/com.palsmon.app-Yy==/base.apk',
+    );
+  });
+
   test('reports an app without a launcher activity', () async {
     final adb = _ApplicationAdbClient()
       ..responses.add(_result('No activity found\n'));

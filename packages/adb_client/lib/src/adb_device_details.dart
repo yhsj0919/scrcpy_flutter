@@ -106,16 +106,24 @@ final class AdbDeviceDetailsParser {
   }
 
   static ({int totalBytes, int availableBytes})? storage(String output) {
-    for (final line in const LineSplitter().convert(output).reversed) {
+    ({int totalBytes, int availableBytes})? fallback;
+    for (final line in const LineSplitter().convert(output)) {
       final columns = line.trim().split(RegExp(r'\s+'));
-      if (columns.length < 5 || !columns.last.startsWith('/data')) continue;
+      if (columns.length < 4) continue;
+      if (columns.first.toLowerCase().contains('filesystem')) continue;
       final totalKb = int.tryParse(columns[1]);
       final availableKb = int.tryParse(columns[3]);
-      if (totalKb != null && availableKb != null) {
-        return (totalBytes: totalKb * 1024, availableBytes: availableKb * 1024);
-      }
+      if (totalKb == null || availableKb == null || totalKb <= 0) continue;
+      final parsed = (
+        totalBytes: totalKb * 1024,
+        availableBytes: availableKb * 1024,
+      );
+      final mount = columns.last;
+      if (mount == '/data' || mount.startsWith('/data/')) return parsed;
+      // `df -k /data` 在部分机型上不输出 Mounted on，只剩一块数据行。
+      fallback ??= parsed;
     }
-    return null;
+    return fallback;
   }
 
   static Duration? uptime(String output) {

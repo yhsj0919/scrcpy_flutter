@@ -1,9 +1,11 @@
 import 'dart:convert';
+import 'dart:typed_data';
 
 import 'adb_application.dart';
 import 'adb_batch.dart';
 import 'adb_cancellation_token.dart';
 import 'adb_client_base.dart';
+import 'adb_command.dart';
 import 'adb_device.dart';
 import 'adb_device_details.dart';
 import 'adb_device_status.dart';
@@ -270,4 +272,155 @@ final class AdbToolkit {
       unavailable: Map<String, String>.unmodifiable(unavailable),
     );
   }
+
+  static const _remoteScreenshotPath =
+      '/data/local/tmp/device_wall_screencap.png';
+
+  /// 抓取当前屏幕 PNG：优先「设备落盘 + pull」（弱网更稳），失败再试 `exec-out`。
+  ///
+  /// 不启动 scrcpy / 硬件编码。[readLocalFile] 由宿主提供（如 `File(path).readAsBytes`），
+  /// 以保持本库不依赖 `dart:io`。
+  Future<Uint8List> captureScreenshot(
+    String serial, {
+    required String localPath,
+    required Future<Uint8List> Function(String path) readLocalFile,
+    Future<void> Function(String path)? deleteLocalFile,
+    AdbCancellationToken? cancellationToken,
+    Duration timeout = const Duration(seconds: 90),
+  }) async {
+    Object? pullError;
+    try {
+      return await _captureScreenshotViaPull(
+        serial,
+        localPath: localPath,
+        readLocalFile: readLocalFile,
+        deleteLocalFile: deleteLocalFile,
+        cancellationToken: cancellationToken,
+        timeout: timeout,
+      );
+    } catch (error) {
+      pullError = error;
+    }
+    try {
+      return await _captureScreenshotViaExecOut(
+        serial,
+        cancellationToken: cancellationToken,
+        timeout: timeout,
+      );
+    } catch (error) {
+      throw AdbException(
+        AdbErrorCode.commandFailed,
+        'Unable to capture screenshot '
+        '(pull: $pullError; exec-out: $error)',
+      );
+    }
+  }
+
+  Future<Uint8List> _captureScreenshotViaPull(
+    String serial, {
+    required String localPath,
+    required Future<Uint8List> Function(String path) readLocalFile,
+    Future<void> Function(String path)? deleteLocalFile,
+    AdbCancellationToken? cancellationToken,
+    required Duration timeout,
+  }) async {
+    final capture = await client.execute(
+      AdbCommand(
+        <String>[
+          '-s',
+          serial,
+          'shell',
+          'screencap',
+          '-p',
+          _remoteScreenshotPath,
+        ],
+        timeout: timeout,
+      ),
+      cancellationToken: cancellationToken,
+    );
+    if (!capture.isSuccess) {
+      throw AdbException(
+        AdbErrorCode.commandFailed,
+        'Unable to write screenshot on device',
+        exitCode: capture.exitCode,
+      );
+    }
+    try {
+      final pull = await client.execute(
+        AdbCommand(
+          <String>['-s', serial, 'pull', _remoteScreenshotPath, localPath],
+          timeout: timeout,
+        ),
+        cancellationToken: cancellationToken,
+      );
+      if (!pull.isSuccess) {
+        throw AdbException(
+          AdbErrorCode.commandFailed,
+          'Unable to pull screenshot',
+          exitCode: pull.exitCode,
+        );
+      }
+      final bytes = await readLocalFile(localPath);
+      if (!_looksLikePng(bytes)) {
+        throw const AdbException(
+          AdbErrorCode.commandFailed,
+          'Screenshot file is not a valid PNG',
+        );
+      }
+      return bytes;
+    } finally {
+      try {
+        await client.execute(
+          AdbCommand(
+            <String>['-s', serial, 'shell', 'rm', '-f', _remoteScreenshotPath],
+            timeout: const Duration(seconds: 15),
+          ),
+          cancellationToken: cancellationToken,
+        );
+      } catch (_) {}
+      try {
+        await deleteLocalFile?.call(localPath);
+      } catch (_) {}
+    }
+  }
+
+  Future<Uint8List> _captureScreenshotViaExecOut(
+    String serial, {
+    AdbCancellationToken? cancellationToken,
+    required Duration timeout,
+  }) async {
+    final result = await client.execute(
+      AdbCommand(
+        <String>['-s', serial, 'exec-out', 'screencap', '-p'],
+        timeout: timeout,
+      ),
+      cancellationToken: cancellationToken,
+    );
+    if (!result.isSuccess) {
+      throw AdbException(
+        AdbErrorCode.commandFailed,
+        'Unable to capture screenshot',
+        exitCode: result.exitCode,
+      );
+    }
+    final bytes = Uint8List.fromList(result.stdout);
+    if (!_looksLikePng(bytes)) {
+      throw const AdbException(
+        AdbErrorCode.commandFailed,
+        'Screenshot response is not a valid PNG',
+      );
+    }
+    return bytes;
+  }
+
+  static bool _looksLikePng(Uint8List bytes) =>
+      bytes.length >= 8 &&
+      bytes[0] == 0x89 &&
+      bytes[1] == 0x50 &&
+      bytes[2] == 0x4E &&
+      bytes[3] == 0x47 &&
+      bytes[4] == 0x0D &&
+      bytes[5] == 0x0A &&
+      bytes[6] == 0x1A &&
+      bytes[7] == 0x0A;
 }

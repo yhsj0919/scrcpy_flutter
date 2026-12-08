@@ -38,6 +38,9 @@ final class AdbApplication {
     this.apkPath,
     this.uid,
     this.launchable = false,
+    this.systemVersionName,
+    this.systemVersionCode,
+    this.systemApkPath,
   });
 
   final String packageName;
@@ -50,6 +53,15 @@ final class AdbApplication {
   final int? uid;
   final bool launchable;
 
+  /// 系统分区预装底包版本（`Hidden system packages`）；无更新包时为空。
+  final String? systemVersionName;
+  final int? systemVersionCode;
+  final String? systemApkPath;
+
+  /// 当前生效安装是否在 `/data/app`（覆盖安装 / 更新包）。
+  bool get isDataInstall =>
+      apkPath != null && !AdbApplicationParser._isSystemPath(apkPath!);
+
   AdbApplication copyWith({String? name}) => AdbApplication(
     packageName: packageName,
     name: name ?? this.name,
@@ -60,6 +72,9 @@ final class AdbApplication {
     apkPath: apkPath,
     uid: uid,
     launchable: launchable,
+    systemVersionName: systemVersionName,
+    systemVersionCode: systemVersionCode,
+    systemApkPath: systemApkPath,
   );
 
   bool matches(String query) {
@@ -133,38 +148,104 @@ final class AdbApplicationParser {
     return List<AdbApplication>.unmodifiable(result);
   }
 
+  /// 解析 `dumpsys package <name>` / `dumpsys package packages` 输出中的版本信息。
   static Map<String, ({String? versionName, int? versionCode, bool enabled})>
-  _parsePackageDump(String output) {
-    final result =
-        <String, ({String? versionName, int? versionCode, bool enabled})>{};
+  parsePackageDump(String output) => {
+    for (final entry in parsePackageInstallDump(output).entries)
+      entry.key: (
+        versionName: entry.value.versionName,
+        versionCode: entry.value.versionCode,
+        enabled: entry.value.enabled,
+      ),
+  };
+
+  /// 解析包安装详情，含当前生效包与 Hidden system 底包。
+  static Map<String, AdbPackageInstallDump> parsePackageInstallDump(
+    String output,
+  ) {
+    final result = <String, AdbPackageInstallDump>{};
     String? packageName;
     String? versionName;
     int? versionCode;
+    String? codePath;
     var enabled = true;
+    var inHiddenSystem = false;
+    String? hiddenPackageName;
+    String? hiddenVersionName;
+    int? hiddenVersionCode;
+    String? hiddenCodePath;
 
-    void commit() {
+    void commitActive() {
       final name = packageName;
-      if (name != null) {
-        result[name] = (
-          versionName: versionName,
-          versionCode: versionCode,
-          enabled: enabled,
-        );
-      }
+      if (name == null) return;
+      final existing = result[name];
+      result[name] = AdbPackageInstallDump(
+        versionName: versionName,
+        versionCode: versionCode,
+        enabled: enabled,
+        codePath: codePath,
+        systemVersionName: existing?.systemVersionName,
+        systemVersionCode: existing?.systemVersionCode,
+        systemCodePath: existing?.systemCodePath,
+      );
+    }
+
+    void commitHidden() {
+      final name = hiddenPackageName;
+      if (name == null) return;
+      final existing = result[name];
+      result[name] = AdbPackageInstallDump(
+        versionName: existing?.versionName,
+        versionCode: existing?.versionCode,
+        enabled: existing?.enabled ?? true,
+        codePath: existing?.codePath,
+        systemVersionName: hiddenVersionName,
+        systemVersionCode: hiddenVersionCode,
+        systemCodePath: hiddenCodePath,
+      );
     }
 
     for (final line in const LineSplitter().convert(output)) {
-      final packageMatch = RegExp(r'^\s*Package \[([^\]]+)\]').firstMatch(line);
+      final trimmed = line.trim();
+      if (trimmed.startsWith('Hidden system packages:')) {
+        commitActive();
+        packageName = null;
+        inHiddenSystem = true;
+        continue;
+      }
+      final packageMatch = RegExp(r'^Package \[([^\]]+)\]').firstMatch(trimmed);
       if (packageMatch != null) {
-        commit();
-        packageName = packageMatch.group(1);
-        versionName = null;
-        versionCode = null;
-        enabled = true;
+        if (inHiddenSystem) {
+          commitHidden();
+          hiddenPackageName = packageMatch.group(1);
+          hiddenVersionName = null;
+          hiddenVersionCode = null;
+          hiddenCodePath = null;
+        } else {
+          commitActive();
+          packageName = packageMatch.group(1);
+          versionName = null;
+          versionCode = null;
+          codePath = null;
+          enabled = true;
+        }
+        continue;
+      }
+      if (inHiddenSystem) {
+        if (hiddenPackageName == null) continue;
+        if (trimmed.startsWith('versionCode=')) {
+          hiddenVersionCode = int.tryParse(
+            RegExp(r'versionCode=(\d+)').firstMatch(trimmed)?.group(1) ?? '',
+          );
+        } else if (trimmed.startsWith('versionName=')) {
+          final value = trimmed.substring('versionName='.length).trim();
+          hiddenVersionName = value == 'null' || value.isEmpty ? null : value;
+        } else if (trimmed.startsWith('codePath=')) {
+          hiddenCodePath = trimmed.substring('codePath='.length).trim();
+        }
         continue;
       }
       if (packageName == null) continue;
-      final trimmed = line.trim();
       if (trimmed.startsWith('versionCode=')) {
         versionCode = int.tryParse(
           RegExp(r'versionCode=(\d+)').firstMatch(trimmed)?.group(1) ?? '',
@@ -172,6 +253,8 @@ final class AdbApplicationParser {
       } else if (trimmed.startsWith('versionName=')) {
         final value = trimmed.substring('versionName='.length).trim();
         versionName = value == 'null' || value.isEmpty ? null : value;
+      } else if (trimmed.startsWith('codePath=')) {
+        codePath = trimmed.substring('codePath='.length).trim();
       } else if (trimmed.startsWith('User 0:')) {
         final state = int.tryParse(
           RegExp(r'\benabled=(\d+)').firstMatch(trimmed)?.group(1) ?? '',
@@ -179,8 +262,28 @@ final class AdbApplicationParser {
         if (state != null) enabled = state == 0 || state == 1;
       }
     }
-    commit();
+    if (inHiddenSystem) {
+      commitHidden();
+    } else {
+      commitActive();
+    }
     return result;
+  }
+
+  static Map<String, ({String? versionName, int? versionCode, bool enabled})>
+  _parsePackageDump(String output) => parsePackageDump(output);
+
+  /// 从 `pm path` 输出中优先取 `/data/app` 路径。
+  static String? preferredApkPath(String output) {
+    String? fallback;
+    for (final line in const LineSplitter().convert(output)) {
+      final match = RegExp(r'^package:(.+)$').firstMatch(line.trim());
+      if (match == null) continue;
+      final path = match.group(1)!;
+      if (!_isSystemPath(path)) return path;
+      fallback ??= path;
+    }
+    return fallback;
   }
 
   static bool _isSystemPath(String path) =>
@@ -267,6 +370,62 @@ final class AdbApplicationManager {
     }
   }
 
+  /// 查询单个包名的安装信息；未安装时返回 null。
+  ///
+  /// 对「系统预装 + /data 覆盖安装」的包，[AdbApplication.versionName] 为当前生效版本，
+  /// [AdbApplication.systemVersionName] 为 Hidden system 底包版本。
+  Future<AdbApplication?> getApplication(
+    String packageName, {
+    AdbCancellationToken? cancellationToken,
+  }) async {
+    _validatePackageName(packageName);
+    final dumpResult = await adbClient.shell(serial, <String>[
+      'dumpsys',
+      'package',
+      packageName,
+    ], cancellationToken: cancellationToken);
+    if (!dumpResult.isSuccess) return null;
+    final dumpOutput = utf8.decode(dumpResult.stdout, allowMalformed: true);
+    final details =
+        AdbApplicationParser.parsePackageInstallDump(dumpOutput)[packageName];
+    if (details == null ||
+        (details.versionName == null &&
+            details.versionCode == null &&
+            details.codePath == null &&
+            details.systemVersionName == null)) {
+      return null;
+    }
+
+    String? apkPath = details.codePath;
+    final pathResult = await adbClient.shell(serial, <String>[
+      'pm',
+      'path',
+      packageName,
+    ], cancellationToken: cancellationToken);
+    if (pathResult.isSuccess) {
+      apkPath =
+          AdbApplicationParser.preferredApkPath(
+            utf8.decode(pathResult.stdout, allowMalformed: true),
+          ) ??
+          apkPath;
+    }
+
+    return AdbApplication(
+      packageName: packageName,
+      name: packageName,
+      type: apkPath != null && AdbApplicationParser._isSystemPath(apkPath)
+          ? AdbApplicationType.system
+          : AdbApplicationType.user,
+      enabled: details.enabled,
+      versionName: details.versionName,
+      versionCode: details.versionCode,
+      apkPath: apkPath,
+      systemVersionName: details.systemVersionName,
+      systemVersionCode: details.systemVersionCode,
+      systemApkPath: details.systemCodePath,
+    );
+  }
+
   Future<List<AdbApplication>> listApplications({
     AdbCancellationToken? cancellationToken,
   }) async {
@@ -325,4 +484,24 @@ final class AdbApplicationManager {
     ...result.stdout,
     ...result.stderr,
   ], allowMalformed: true);
+}
+
+final class AdbPackageInstallDump {
+  const AdbPackageInstallDump({
+    this.versionName,
+    this.versionCode,
+    this.enabled = true,
+    this.codePath,
+    this.systemVersionName,
+    this.systemVersionCode,
+    this.systemCodePath,
+  });
+
+  final String? versionName;
+  final int? versionCode;
+  final bool enabled;
+  final String? codePath;
+  final String? systemVersionName;
+  final int? systemVersionCode;
+  final String? systemCodePath;
 }

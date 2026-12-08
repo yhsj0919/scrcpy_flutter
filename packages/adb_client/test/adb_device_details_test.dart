@@ -58,6 +58,13 @@ void main() {
       (totalBytes: 102400000, availableBytes: 61440000),
     );
     expect(
+      AdbDeviceDetailsParser.storage(
+        'Filesystem 1K-blocks Used Available Use%\n'
+        '/dev/block/dm-8 100000 40000 60000 40%\n',
+      ),
+      (totalBytes: 102400000, availableBytes: 61440000),
+    );
+    expect(
       AdbDeviceDetailsParser.uptime('90061.25 123.00\n'),
       const Duration(milliseconds: 90061250),
     );
